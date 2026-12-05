@@ -1,10 +1,15 @@
 import hashlib
-from datetime import date
+from datetime import date, datetime, timedelta, timezone
 import importlib.util
 import json
+from io import BytesIO, StringIO
+import os
 from pathlib import Path
 import tempfile
+from types import ModuleType
 import unittest
+import sys
+from unittest.mock import MagicMock, patch
 
 spec = importlib.util.spec_from_file_location('catalog_refresh', Path(__file__).with_name('refresh.py'))
 refresh = importlib.util.module_from_spec(spec)
@@ -16,6 +21,9 @@ class MissingObject(Exception):
 
 
 class MemoryS3:
+    class exceptions:
+        NoSuchKey = MissingObject
+
     def __init__(self):
         self.objects = {}
         self.writes = []
@@ -24,6 +32,12 @@ class MemoryS3:
         if Key not in self.objects:
             raise MissingObject()
         return {}
+
+    def get_object(self, Bucket, Key):
+        if Key not in self.objects:
+            raise MissingObject()
+        body = self.objects[Key]
+        return {'Body': BytesIO(body), 'ETag': hashlib.md5(body).hexdigest()}
 
     def put_object(self, Bucket, Key, Body, **kwargs):
         previous = self.objects.get(Key)
@@ -34,6 +48,119 @@ class MemoryS3:
             raise RuntimeError('Concurrent publication')
         self.objects[Key] = Body
         self.writes.append(Key)
+
+
+class SubjectIndexTests(unittest.TestCase):
+    def setUp(self):
+        self.session = MagicMock()
+        self.url = 'https://example.test/catalog'
+
+    def response(self, html):
+        response = MagicMock()
+        response.__enter__.return_value.text = html
+        return response
+
+    def test_retries_maintenance_until_the_full_subject_list_returns(self):
+        codes = [f'T{chr(65 + n // 26)}{chr(65 + n % 26)}A' for n in range(100)]
+        options = ''.join(f'<option value="{code}">{code}</option>' for code in codes)
+        self.session.get.side_effect = [
+            self.response('<title>System Maintenance</title>'),
+            self.response(f'<select id="ddl_subject"><option value=""></option>{options}</select>'),
+        ]
+        with patch.object(refresh.time, 'sleep') as sleep:
+            self.assertEqual(refresh.load_subject_codes(self.session, self.url), codes)
+        sleep.assert_called_once_with(15)
+
+    def test_fails_closed_when_the_subject_list_stays_incomplete(self):
+        options = '<option value="TEST">TEST</option>' * 100
+        self.session.get.return_value = self.response(
+            f'<select id="ddl_subject"><option value=""></option>{options}</select>'
+        )
+        with patch.object(refresh.time, 'sleep'), self.assertRaisesRegex(RuntimeError, 'valid subject list'):
+            refresh.load_subject_codes(self.session, self.url)
+        self.assertEqual(self.session.get.call_count, 3)
+
+
+class CheckpointTests(unittest.TestCase):
+    def test_rejects_stale_future_and_mismatched_checkpoints(self):
+        now = datetime(2026, 12, 5, 16, tzinfo=timezone.utc)
+        earliest = now - timedelta(hours=24)
+        state = {'schemaVersion': 2, 'baselineCheckedAt': '2026-12-04T16:00:00Z'}
+        checked = now - timedelta(hours=6)
+        saved = {**state, 'subject': 'TEST', 'courses': [], 'checkedAt': checked.isoformat()}
+        self.assertEqual(refresh.read_checkpoint(saved, state, 'TEST', earliest, now), ([], checked))
+
+        for invalid in (
+            {'checkedAt': earliest.isoformat()}, {'checkedAt': (now + timedelta(hours=1)).isoformat()},
+            {'checkedAt': '2026-12-05T10:00:00'}, {'checkedAt': None},
+            {'subject': 'OTHER'}, {'baselineCheckedAt': '2026-12-05T00:00:00Z'},
+        ):
+            with self.subTest(invalid=invalid):
+                self.assertIsNone(refresh.read_checkpoint({**saved, **invalid}, state, 'TEST', earliest, now))
+
+    def test_resumes_completed_subjects_after_maintenance(self):
+        checked = []
+        maintenance = True
+
+        class Scraper:
+            def __init__(self, dirname, timestamp, **kwargs):
+                self.root = Path(dirname) / timestamp
+                (self.root / 'courses').mkdir(parents=True, exist_ok=True)
+                self.log_file = StringIO()
+                self.sess = MagicMock()
+                self.get_captcha = MagicMock()
+                self.course_url = 'https://example.test/catalog'
+
+            def search_subject(self, code):
+                checked.append(code)
+                if maintenance and code == 'BBBB':
+                    raise refresh.UpstreamMaintenance()
+                (self.root / 'courses' / f'{code}.json').write_text('[]')
+
+            def generate_stat(self):
+                (self.root / 'derived').mkdir()
+                (self.root / 'derived' / 'faculty_subjects.json').write_text('{}')
+
+        scraper_module = ModuleType('cuscraper')
+        scraper_module.CourseScraper = Scraper
+        s3 = MemoryS3()
+        cwd = Path.cwd()
+        search_path = sys.path[:]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data = root / 'data'
+            (data / 'courses').mkdir(parents=True)
+            (data / 'derived').mkdir()
+            (data / 'derived' / 'faculty_subjects.json').write_text('{}')
+
+            def run(name):
+                work = root / name
+                work.mkdir()
+                try:
+                    return refresh.crawl(
+                        s3, 'catalog', data, work, 'scheduled-date', '2026-27 Term 2', None, 1)
+                finally:
+                    os.chdir(cwd)
+                    sys.path[:] = search_path
+
+            with patch.dict(sys.modules, {'cuscraper': scraper_module}), patch.object(
+                refresh, 'load_subject_codes', return_value=['AAAA', 'BBBB', 'CCCC']
+            ):
+                with self.assertRaises(refresh.UpstreamMaintenance):
+                    run('first')
+                key = 'checkpoints/scheduled-date/AAAA.json'
+                first = json.loads(s3.objects[key])['checkedAt']
+                self.assertEqual(s3.writes, [key])
+                self.assertEqual(checked, ['AAAA', 'BBBB'])
+
+                maintenance = False
+                output, count, observed = run('recovery')
+
+            self.assertEqual(checked, ['AAAA', 'BBBB', 'BBBB', 'CCCC'])
+            self.assertEqual(count, 3)
+            self.assertTrue((output / 'courses' / 'AAAA.json').is_file())
+            oldest = datetime.fromisoformat(first).isoformat(timespec='milliseconds').replace('+00:00', 'Z')
+            self.assertEqual(observed, oldest)
 
 
 class PublicationTests(unittest.TestCase):

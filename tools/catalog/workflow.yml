@@ -2,10 +2,11 @@ name: Daily course catalog
 on:
   schedule:
     - cron: '23 20 * * *'
+    - cron: '53 2,8,14 * * *'
   workflow_dispatch:
     inputs:
       resume_run:
-        description: Optional failed run ID to resume
+        description: Optional checkpoint group from a failed run (see the refresh log)
         required: false
         type: string
       publish_only:
@@ -26,16 +27,32 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          path: data
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-        with:
           repository: cutopia-labs/CUtopia
           ref: ${{ vars.CATALOG_UPDATER_REF }}
           path: app
           persist-credentials: false
+      - name: Decide whether recovery is needed
+        id: plan
+        env:
+          SCHEDULE: ${{ github.event.schedule }}
+        run: |
+          scheduled_group="scheduled-$(TZ=Asia/Hong_Kong date +%F)"
+          echo "checkpoint_group=$scheduled_group" >> "$GITHUB_OUTPUT"
+          if [ "$SCHEDULE" = '53 2,8,14 * * *' ] &&
+            python3 -u app/tools/catalog/check.py --fresh-within 24; then
+            echo "refresh=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "refresh=true" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        if: steps.plan.outputs.refresh == 'true'
+        with:
+          path: data
       - name: Load pinned scraper
+        if: steps.plan.outputs.refresh == 'true'
         run: git -C app submodule update --init --depth 1 tools/scraper
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        if: steps.plan.outputs.refresh == 'true'
         with:
           python-version: '3.10'
           cache: pip
@@ -43,26 +60,35 @@ jobs:
             app/tools/catalog/requirements.txt
             app/tools/scraper/requirements.txt
       - name: Install crawler
+        if: steps.plan.outputs.refresh == 'true'
         run: pip install -r app/tools/catalog/requirements.txt
       - name: Test publication invariants
+        if: steps.plan.outputs.refresh == 'true'
         run: python -m unittest discover -s app/tools/catalog -p 'test_*.py'
       - uses: aws-actions/configure-aws-credentials@ff717079ee2060e4bcee96c4779b553acc87447c
+        if: steps.plan.outputs.refresh == 'true'
         with:
           role-to-assume: ${{ vars.CATALOG_PUBLISHER_ROLE }}
           aws-region: ap-southeast-1
           role-duration-seconds: 7200
       - name: Refresh, validate and publish data
+        id: publish
+        if: steps.plan.outputs.refresh == 'true'
         env:
           RESUME_RUN: ${{ inputs.resume_run }}
+          SCHEDULED_GROUP: ${{ steps.plan.outputs.checkpoint_group }}
           PUBLISH_ONLY: ${{ inputs.publish_only }}
         run: |
+          run_id="${RESUME_RUN:-$GITHUB_RUN_ID}"
+          if [ "$GITHUB_EVENT_NAME" = 'schedule' ]; then run_id="$SCHEDULED_GROUP"; fi
           extra=()
           if [ "$PUBLISH_ONLY" = 'true' ]; then extra+=(--publish-only); fi
           python -u app/tools/catalog/refresh.py \
             --data-dir "$GITHUB_WORKSPACE/data" \
             --bucket "${{ vars.CATALOG_BUCKET }}" \
-            --run-id "${RESUME_RUN:-$GITHUB_RUN_ID}" "${extra[@]}"
+            --run-id "$run_id" "${extra[@]}"
       - name: Record checked data and freshness
+        if: steps.plan.outputs.refresh == 'true'
         working-directory: data
         run: |
           git config user.name 'github-actions[bot]'
@@ -73,9 +99,10 @@ jobs:
             git push
           fi
       - name: Verify public delivery of this publication
+        if: steps.plan.outputs.refresh == 'true'
         run: python -u app/tools/catalog/check.py --expected-report data/last-update.json --attempts 7
       - name: Publish run summary
-        if: always()
+        if: always() && steps.publish.outcome == 'success'
         run: |
           if test -f data/last-update.json; then
             echo '```json' >> "$GITHUB_STEP_SUMMARY"

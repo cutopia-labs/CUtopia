@@ -72,6 +72,17 @@ class DeliveryTests(unittest.TestCase):
         self.assertEqual(result['offeredCourses'], 600)
         self.assertEqual(len(result['verifiedCourses']), 5)
 
+    def test_manifest_only_gate_can_skip_a_recent_full_crawl(self):
+        with patch.object(check, 'fetch', wraps=self.fetch) as fetch:
+            self.assertLess(check.manifest_age(check.BASE_URL, 24), 1)
+            fetch.assert_called_once_with(check.BASE_URL + '/manifest.json')
+
+    def test_manifest_only_gate_requests_recovery_after_a_missed_day(self):
+        self.manifest['checkedAt'] = (datetime.now(timezone.utc) - timedelta(hours=25)).isoformat()
+        with patch.object(check, 'fetch', self.fetch):
+            with self.assertRaisesRegex(ValueError, 'last full crawl'):
+                check.manifest_age(check.BASE_URL, 24)
+
     def test_rejects_stale_or_future_crawl_timestamps(self):
         now = datetime.now(timezone.utc)
         for delta in (timedelta(hours=-37), timedelta(hours=1)):

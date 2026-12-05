@@ -48,6 +48,11 @@ def validate_freshness(manifest, max_age_hours, now=None):
     return age
 
 
+def manifest_age(base_url, max_age_hours):
+    raw, _ = fetch(base_url + '/manifest.json')
+    return validate_freshness(json.loads(raw), max_age_hours)
+
+
 def sections_for_api(sections):
     # The GraphQL contract exposes scalar arrays as strings (including day numbers).
     return {name: {field: [str(value) if value is not None else None for value in row[field]]
@@ -143,10 +148,22 @@ def check(base_url=BASE_URL, api_url=API_URL, max_age_hours=36, expected=None):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--expected-report', type=Path)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--expected-report', type=Path)
+    mode.add_argument('--fresh-within', type=int, metavar='HOURS',
+                      help='Check only the manifest age and integrity for scheduled recovery')
     parser.add_argument('--attempts', type=int, choices=range(1, 8), default=3)
     parser.add_argument('--retry-seconds', type=int, choices=range(0, 31), default=20)
     args = parser.parse_args()
+    if args.fresh_within is not None:
+        if args.fresh_within <= 0:
+            parser.error('--fresh-within must be positive')
+        try:
+            age = manifest_age(BASE_URL, args.fresh_within)
+        except (OSError, ValueError, TypeError, KeyError) as error:
+            parser.exit(1, f'Catalog refresh needed: {error}\n')
+        print(f'Latest published full crawl is {age:.1f} hours old')
+        return
     expected = json.loads(args.expected_report.read_text()) if args.expected_report else None
     for attempt in range(args.attempts):
         try:

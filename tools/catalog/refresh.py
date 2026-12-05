@@ -12,7 +12,9 @@ import shutil
 import sys
 import tempfile
 import threading
-from datetime import date, datetime, timezone
+import time
+from datetime import date, datetime, timedelta, timezone
+from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
 
@@ -231,12 +233,54 @@ def publish(s3, bucket, directory, current_term, previous, previous_etag, checke
     return manifest, changed
 
 
-def crawl(s3, bucket, data, work, run_id, current_term, baseline_version, workers):
+class UpstreamMaintenance(RuntimeError):
+    def __init__(self):
+        super().__init__('Official catalog is under maintenance')
+
+
+def load_subject_codes(session, url):
+    from bs4 import BeautifulSoup
+
+    delays = (0, 15, 30)
+    for attempt, wait_seconds in enumerate(delays, start=1):
+        if wait_seconds:
+            time.sleep(wait_seconds)
+        try:
+            with session.get(url) as response:
+                soup = BeautifulSoup(response.text, 'html.parser')
+            if soup.title and soup.title.get_text(strip=True).casefold() == 'system maintenance':
+                raise UpstreamMaintenance()
+            codes = list(dict.fromkeys(
+                option['value'] for option in soup.select('#ddl_subject option')[1:] if option.get('value')
+            ))
+            if len(codes) < 100 or not all(re.fullmatch('[A-Z_]{4,12}', code) for code in codes):
+                raise RuntimeError('Official catalog did not return a valid subject list')
+            return codes
+        except RuntimeError as error:
+            print(f'Subject index attempt {attempt}/{len(delays)}: {error}', file=sys.stderr, flush=True)
+            if attempt == len(delays):
+                raise
+
+
+def read_checkpoint(saved, expected_state, subject, earliest, now):
+    if (not isinstance(saved, dict) or saved.get('subject') != subject or
+            not isinstance(saved.get('courses'), list) or
+            not all(saved.get(key) == value for key, value in expected_state.items())):
+        return None
+    try:
+        checked_at = datetime.fromisoformat(saved['checkedAt'].replace('Z', '+00:00'))
+        if earliest < checked_at <= now:
+            return saved['courses'], checked_at
+    except (AttributeError, KeyError, TypeError, ValueError):
+        pass
+    return None
+
+
+def crawl(s3, bucket, data, work, run_id, current_term, previous, workers):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scraper'))
     from cuscraper import CourseScraper
     from requests.adapters import HTTPAdapter
     from urllib3.util.retry import Retry
-    from bs4 import BeautifulSoup
 
     scraper_version = hashlib.sha256(
         Path(__file__).read_bytes() +
@@ -247,7 +291,7 @@ def crawl(s3, bucket, data, work, run_id, current_term, baseline_version, worker
     os.chdir(work)
     local = threading.local()
 
-    def make_scraper(label):
+    def make_scraper():
         cs = CourseScraper(current_term=current_term, merge_dir=str(data),
                            dirname=str(work / 'crawl'), timestamp='catalog')
         cs.log_file.close()
@@ -258,6 +302,9 @@ def crawl(s3, bucket, data, work, run_id, current_term, baseline_version, worker
         def timed_request(method, url, **kwargs):
             kwargs.setdefault('timeout', (10, 30))
             response = request(method, url.replace('http://', 'https://'), **kwargs)
+            if urlsplit(response.url).path.lower() == '/maintenance.html':
+                response.close()
+                raise UpstreamMaintenance()
             response.raise_for_status()
             return response
 
@@ -273,62 +320,80 @@ def crawl(s3, bucket, data, work, run_id, current_term, baseline_version, worker
         cs.get_captcha = bounded_captcha
         return cs
 
-    coordinator = make_scraper('coordinator')
+    coordinator = make_scraper()
+    with coordinator.sess:
+        expected = load_subject_codes(coordinator.sess, coordinator.course_url)
     shutil.copytree(data / 'courses', output / 'courses', dirs_exist_ok=True)
-    response = coordinator.sess.get(coordinator.course_url)
-    soup = BeautifulSoup(response.text, 'html.parser')
-    coordinator.code_list = [option.get('value') for option in soup.select('#ddl_subject option')[1:] if option.get('value')]
-    if len(coordinator.code_list) < 100:
-        raise RuntimeError('Official catalog did not return a valid subject list')
-    expected = coordinator.code_list
-    expected_state = {'schemaVersion': 1, 'scraperVersion': scraper_version,
-                      'baselineVersion': baseline_version, 'currentTerm': current_term}
-    done = []
+    expected_state = {'schemaVersion': 2, 'scraperVersion': scraper_version,
+                      'baselineVersion': previous['version'] if previous else None,
+                      'baselineCheckedAt': previous['checkedAt'] if previous else None,
+                      'currentTerm': current_term}
+    started_at = datetime.now(timezone.utc)
+    earliest = started_at - timedelta(hours=24)
+    if previous:
+        previous_checked = datetime.fromisoformat(previous['checkedAt'].replace('Z', '+00:00'))
+        earliest = max(earliest, previous_checked)
+    print(f'Using checkpoint group {run_id}', flush=True)
+    done = 0
     lock = threading.Lock()
+    maintenance = threading.Event()
+
+    def progress(message):
+        nonlocal done
+        with lock:
+            done += 1
+            print(f'{message} {done}/{len(expected)} subjects', file=sys.__stderr__, flush=True)
 
     def subject(code):
-        if not re.fullmatch('[A-Z_]{4,12}', code):
-            raise ValueError('Invalid subject code')
+        if maintenance.is_set():
+            raise UpstreamMaintenance()
         key = f'checkpoints/{run_id}/{code}.json'
+        path = output / 'courses' / (code + '.json')
         saved, _ = get_json(s3, bucket, key)
-        if saved and all(saved.get(k) == v for k, v in expected_state.items()):
-            if saved.get('subject') == code and isinstance(saved.get('courses'), list):
-                (output / 'courses' / (code + '.json')).write_bytes(canonical(saved['courses']))
-                with lock:
-                    done.append(code)
-                    print(f'Resumed {len(done)}/{len(expected)} subjects', file=sys.__stderr__, flush=True)
-                return code
-        if not hasattr(local, 'scraper'):
-            local.scraper = make_scraper(threading.current_thread().name)
-        cs = local.scraper
-        last_error = None
+        checkpoint = read_checkpoint(saved, expected_state, code, earliest, started_at)
+        if checkpoint is not None:
+            rows, checked_at = checkpoint
+            path.write_bytes(canonical(rows))
+            progress('Resumed')
+            return checked_at
+
         for attempt in range(3):
+            if maintenance.is_set():
+                raise UpstreamMaintenance()
+            if not hasattr(local, 'scraper'):
+                local.scraper = make_scraper()
+            cs = local.scraper
+            cs.auto_captcha_attempts = 0
+            cs.log_file.seek(0)
+            cs.log_file.truncate()
+            checked_at = datetime.now(timezone.utc)
             try:
-                cs.auto_captcha_attempts = 0
-                cs.log_file.seek(0)
-                cs.log_file.truncate()
                 cs.search_subject(code)
                 errors = cs.log_file.getvalue()
                 if 'Error parsing course section' in errors or 'Error parsing course info' in errors:
                     raise RuntimeError(f'Incomplete parsing for {code}: {errors[-1000:]}')
-                rows = json.loads((output / 'courses' / (code + '.json')).read_text())
-                s3.put_object(Bucket=bucket, Key=key,
-                              Body=canonical({**expected_state, 'subject': code, 'courses': rows}),
-                              ContentType='application/json')
-                with lock:
-                    done.append(code)
-                    print(f'Completed {len(done)}/{len(expected)} subjects', file=sys.__stderr__, flush=True)
-                return code
-            except Exception as error:
-                last_error = error
-                local.scraper = cs = make_scraper(f'retry-{code}-{attempt}')
-        raise last_error
+                rows = json.loads(path.read_text())
+            except UpstreamMaintenance:
+                maintenance.set()
+                cs.sess.close()
+                raise
+            except Exception:
+                cs.sess.close()
+                del local.scraper
+                if attempt == 2:
+                    raise
+                continue
+
+            s3.put_object(Bucket=bucket, Key=key,
+                          Body=canonical({**expected_state, 'subject': code, 'courses': rows,
+                                          'checkedAt': checked_at.isoformat()}),
+                          ContentType='application/json')
+            progress('Completed')
+            return checked_at
 
     with open(work / 'crawl.log', 'w') as log, contextlib.redirect_stdout(log):
         with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
-            completed = list(pool.map(subject, expected))
-        if set(completed) != set(expected):
-            raise RuntimeError('Catalog crawl is incomplete')
+            checked_at = min(pool.map(subject, expected))
         coordinator.generate_stat()
     # Retain known faculty mappings when an official department was renamed.
     old = json.loads((data / 'derived/faculty_subjects.json').read_text())
@@ -339,7 +404,7 @@ def crawl(s3, bucket, data, work, run_id, current_term, baseline_version, worker
         faculties.setdefault(faculty, []).extend(code for code in codes if code not in assigned)
         faculties[faculty] = sorted(set(faculties[faculty]))
     faculty_file.write_bytes(canonical(faculties))
-    return output, len(expected)
+    return output, len(expected), checked_at.isoformat(timespec='milliseconds').replace('+00:00', 'Z')
 
 
 def main():
@@ -367,14 +432,16 @@ def main():
         require_published_courses(data, previous)
     with tempfile.TemporaryDirectory(prefix='cutopia-catalog-') as temporary:
         work = Path(temporary)
-        output, count = (data, 0) if args.publish_only else crawl(
-            s3, args.bucket, data, work, args.run_id, current_term,
-            previous['version'] if previous else None, args.workers)
+        if args.publish_only:
+            output, count = data, 0
+            checked_at = previous['checkedAt'] if previous else None
+        else:
+            output, count, checked_at = crawl(
+                s3, args.bucket, data, work, args.run_id, current_term, previous, args.workers)
         current_term, selection_reason = select_term(output, config, previous_term)
         summary = validate(output, data, current_term, previous_term)
         update_availability(output, current_term)
-        manifest, changed = publish(s3, args.bucket, output, current_term, previous, etag,
-                                    previous['checkedAt'] if args.publish_only and previous else None)
+        manifest, changed = publish(s3, args.bucket, output, current_term, previous, etag, checked_at)
         if output != data:
             for name in ('courses', 'derived', 'resources'):
                 shutil.copytree(output / name, data / name, dirs_exist_ok=True)

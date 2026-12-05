@@ -1,15 +1,21 @@
 # Daily course catalog
 
-The data repository runs `workflow.yml` daily at 04:23 Hong Kong time and supports
-manual runs. Application code and the scraper are pinned to reviewed revisions.
-GitHub concurrency serializes complete runs; four bounded crawler workers fetch
-subjects, with HTTPS, request timeouts, bounded captcha attempts and retries.
+The data repository runs `workflow.yml` daily at 04:23 Hong Kong time. Automatic
+recovery runs are scheduled for 10:53, 16:53 and 22:53 HKT. They skip the crawl
+when the published manifest confirms a full crawl within the last 24 hours.
+Manual runs are also supported. Application code and the scraper are pinned to
+reviewed revisions. GitHub concurrency serializes runs, and four bounded crawler
+workers fetch subjects over HTTPS with timeouts and retries.
 
 The publisher uses GitHub OIDC and a role limited to the catalog bucket. No Atlas,
 SMTP or application deployment credentials are needed. Checkpoints are private
 under `checkpoints/<run-id>/`; only `published/` is accessible through CloudFront.
-Checkpoints expire after 14 days. Use the failed workflow run ID as `resume_run`
-to restore validated subjects with matching scraper, term and baseline versions.
+Scheduled runs on the same Hong Kong date share a checkpoint group. Use the
+group shown in the refresh log as `resume_run` to resume manually. A checkpoint
+must match the scraper, term and baseline versions, be newer than the previous
+full crawl, and be less than 24 hours old. An incomplete crawl never advances
+the manifest. When a run resumes, `checkedAt` reflects when its oldest subject
+was checked. S3 expires checkpoint files after 14 days.
 
 Every successful crawl validates directory membership, historical identifiers and
 instructors, indexes, meeting arrays and unexpected offering reductions. Errors
@@ -46,10 +52,10 @@ For routine maintenance:
 
 - Check the latest workflow result and `https://data.cutopia.app/manifest.json`.
   `checkedAt` advances after every successful full crawl, even with unchanged
-  course content. GitHub may delay scheduled runs; 04:23 is a target start time.
-- If a run fails, inspect its logs and dispatch the workflow with its run ID in
-  `resume_run`. A changed scraper, term or published baseline invalidates old
-  checkpoints and starts those subjects again.
+  course content. GitHub may delay scheduled runs.
+- If a run fails, inspect its logs. The next recovery window fills in missing
+  subjects automatically. For an immediate retry, dispatch the workflow with
+  the checkpoint group in `resume_run`.
 - The default planning term follows the undergraduate registration policy below.
   `catalog-config.json` can impose an official `termNotBefore` release date or
   explicitly pin `currentTerm` during an exceptional registration arrangement.
@@ -111,15 +117,23 @@ offered, plus an inactive course (preferably from AIST) whose API sections must
 also be absent for the default semester. `publish_only` cannot disguise stale
 data by changing `checkedAt`.
 Failures appear as failed GitHub Actions runs; repository notification settings
-control who receives GitHub's failure notifications. This is detection, not a
-guarantee against GitHub scheduling or university website outages. The next daily
-run retries a full crawl automatically; manual checkpoint resume remains
-available for faster recovery. Successful data commits also keep the public
+control who receives GitHub's failure notifications. The delivery check runs independently of the
+refresh and still reports a stale snapshot during GitHub scheduling delays or
+university website outages. Successful data commits also keep the public
 repository active, avoiding GitHub's 60-day inactivity suspension while updates
 remain healthy. Check workflow activity if the repository has had no successful
 updates for an extended period.
 
 Run the same read-only delivery check locally with `python tools/catalog/check.py`.
+
+If the refresh logs say the official catalog is under maintenance, check the
+[CUHK source](https://rgsntl.rgs.cuhk.edu.hk/aqs_prd_applx/Public/tt_dsp_crse_catalog.aspx)
+first. The crawler tries the subject list three times. If the maintenance
+redirect appears during subject collection, the crawler stops scheduling
+subject requests and the next run can resume from saved checkpoints. During
+maintenance the most recent verified snapshot stays available and the delivery
+check continues to flag stale data. Once the source returns, verify that the
+next recovery run and post-publication delivery check pass.
 
 Dispatch with `publish_only=true` to reapply the policy to the currently
 published dataset without another crawl or app deployment. This refuses a stale
