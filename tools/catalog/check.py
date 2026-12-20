@@ -30,12 +30,36 @@ def fetch(url, payload=None, headers=None):
         return response.read(), {key.lower(): value for key, value in response.headers.items()}
 
 
-def validate_freshness(manifest, max_age_hours, now=None):
+def hours_since(timestamp, now=None):
     now = now or datetime.now(timezone.utc)
-    checked = datetime.fromisoformat(manifest['checkedAt'].replace('Z', '+00:00'))
-    age = (now - checked).total_seconds() / 3600
-    if not -0.1 <= age <= max_age_hours:
-        raise ValueError(f'Catalog last full crawl is {age:.1f} hours old (limit {max_age_hours})')
+    return (now - datetime.fromisoformat(timestamp.replace('Z', '+00:00'))).total_seconds() / 3600
+
+
+def known_outage(manifest, max_age_hours, now=None):
+    """Return the source notice when the refresh job recently confirmed an outage.
+
+    Staleness is then expected, not a pipeline fault. The notice must itself be
+    recent: if the refresh job stops running, the health check fails again.
+    """
+    source = manifest.get('source')
+    if not isinstance(source, dict) or source.get('status') != 'unavailable':
+        return None
+    try:
+        attempted = hours_since(source['lastAttemptAt'], now)
+    except (KeyError, TypeError, AttributeError, ValueError):
+        return None
+    return source if -0.1 <= attempted <= max_age_hours else None
+
+
+def stale_error(age, max_age_hours):
+    return ValueError(f'Catalog last full crawl is {age:.1f} hours old (limit {max_age_hours})')
+
+
+def validate_manifest(manifest, now=None):
+    """Check the manifest's own integrity and return the age of its last full crawl."""
+    age = hours_since(manifest['checkedAt'], now)
+    if age < -0.1:
+        raise ValueError(f'Catalog last full crawl is {age:.1f} hours old (in the future)')
     if not re.fullmatch(r'20\d{2}-\d{2} Term [12]', manifest['currentTerm']):
         raise ValueError('Default is not a regular undergraduate semester')
     if manifest['currentTerm'] not in manifest['availableTerms']:
@@ -46,6 +70,18 @@ def validate_freshness(manifest, max_age_hours, now=None):
     if manifest['schemaVersion'] != 1 or hashlib.sha256(raw).hexdigest() != manifest['version']:
         raise ValueError('Manifest content does not match its version')
     return age
+
+
+def validate_freshness(manifest, max_age_hours, now=None):
+    age = validate_manifest(manifest, now)
+    if age > max_age_hours:
+        raise stale_error(age, max_age_hours)
+    return age
+
+
+def manifest_age(base_url, max_age_hours):
+    raw, _ = fetch(base_url + '/manifest.json')
+    return validate_freshness(json.loads(raw), max_age_hours)
 
 
 def sections_for_api(sections):
@@ -60,7 +96,9 @@ def check(base_url=BASE_URL, api_url=API_URL, max_age_hours=36, expected=None):
     manifest = json.loads(raw)
     if headers.get('access-control-allow-origin') not in ('*', 'https://cutopia.app'):
         raise ValueError('Public catalog does not allow the production browser origin')
-    age = validate_freshness(manifest, max_age_hours)
+    # Delivery is verified even when the data is stale, so an upstream outage
+    # cannot hide a broken CDN or API. Freshness is judged last.
+    age = validate_manifest(manifest)
     if expected and any(manifest[key] != expected[key] for key in ('version', 'checkedAt', 'currentTerm')):
         raise ValueError('CDN has not reached the just-published catalog')
 
@@ -134,23 +172,47 @@ def check(base_url=BASE_URL, api_url=API_URL, max_age_hours=36, expected=None):
                     for section in actual['sections'] or []}
         if sections != sections_for_api(row.get('terms', {}).get(term) or {}):
             raise ValueError(f'Production sections differ from published catalog: {cid}')
-    return {'version': manifest['version'], 'checkedAt': manifest['checkedAt'],
-            'ageHours': round(age, 2), 'currentTerm': term, 'offeredCourses': len(offered),
-            'verifiedSubjects': subjects, 'verifiedCourses': [cid for cid, _ in samples],
-            'verifiedUnavailableCourse': unavailable,
-            'delivery': 'CDN integrity, browser CORS (including conditional requests), search and production API passed'}
+    result = {'version': manifest['version'], 'checkedAt': manifest['checkedAt'],
+              'ageHours': round(age, 2), 'currentTerm': term, 'offeredCourses': len(offered),
+              'verifiedSubjects': subjects, 'verifiedCourses': [cid for cid, _ in samples],
+              'verifiedUnavailableCourse': unavailable,
+              'delivery': 'CDN integrity, browser CORS (including conditional requests), search and production API passed'}
+    if age > max_age_hours:
+        outage = known_outage(manifest, max_age_hours)
+        if not outage:
+            raise stale_error(age, max_age_hours)
+        result['staleBecause'] = outage
+    return result
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--expected-report', type=Path)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--expected-report', type=Path)
+    mode.add_argument('--fresh-within', type=int, metavar='HOURS',
+                      help='Check only the manifest age and integrity for scheduled recovery')
     parser.add_argument('--attempts', type=int, choices=range(1, 8), default=3)
     parser.add_argument('--retry-seconds', type=int, choices=range(0, 31), default=20)
     args = parser.parse_args()
+    if args.fresh_within is not None:
+        if args.fresh_within <= 0:
+            parser.error('--fresh-within must be positive')
+        try:
+            age = manifest_age(BASE_URL, args.fresh_within)
+        except (OSError, ValueError, TypeError, KeyError) as error:
+            parser.exit(1, f'Catalog refresh needed: {error}\n')
+        print(f'Latest published full crawl is {age:.1f} hours old')
+        return
     expected = json.loads(args.expected_report.read_text()) if args.expected_report else None
     for attempt in range(args.attempts):
         try:
-            print(json.dumps(check(expected=expected), indent=2))
+            result = check(expected=expected)
+            print(json.dumps(result, indent=2))
+            outage = result.get('staleBecause')
+            if outage:
+                # A warning, not a failure: the refresh workflow tracks the outage in one issue.
+                print(f"::warning title=Course data is stale::Serving the crawl from {result['checkedAt']}; "
+                      f"the official catalog has been unavailable ({outage.get('reason')}) since {outage.get('since')}.")
             return
         except Exception as error:
             print(f'Delivery check {attempt + 1}/{args.attempts} failed: {error}', flush=True)

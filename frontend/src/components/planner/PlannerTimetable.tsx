@@ -25,6 +25,7 @@ import {
 } from '../../types';
 import LoadingButton from '../atoms/LoadingButton';
 import TextField from '../atoms/TextField';
+import CatalogFreshnessNotice from '../molecules/CatalogFreshnessNotice';
 import ChipsRow from '../molecules/ChipsRow';
 import Footer from '../molecules/Footer';
 import Section from '../molecules/Section';
@@ -322,6 +323,7 @@ const PlannerTimetable: FC<PlannerTimetableProps> = ({ className, hide }) => {
         }
         fixed
       />
+      <CatalogFreshnessNotice />
       <TimetablePanel
         className={className}
         createTimetable={createTimetable}

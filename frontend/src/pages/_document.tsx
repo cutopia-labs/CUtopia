@@ -6,6 +6,7 @@ const Document: FC = () => (
     <Head>
       <link rel="icon" href="/cutopia-logo.png" />
       <link rel="apple-touch-icon" href="/cutopia-logo.png" />
+      <link rel="preconnect" href="https://data.cutopia.app" crossOrigin="" />
       <link rel="preconnect" href="https://fonts.googleapis.com" />
       <link rel="preconnect" href="https://fonts.gstatic.com" />
       <link

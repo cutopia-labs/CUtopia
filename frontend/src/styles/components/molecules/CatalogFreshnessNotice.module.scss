@@ -1,0 +1,24 @@
+.notice {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin: 0 0 8px;
+  padding: 8px 12px;
+  border-radius: var(--border-radius);
+  border-left: 3px solid var(--warn);
+  background: var(--background-warm);
+  color: var(--caption);
+  font-size: 13px;
+  line-height: var(--line-height-caption);
+
+  svg {
+    flex-shrink: 0;
+    margin-top: 1px;
+    color: var(--warn);
+  }
+
+  a {
+    color: var(--button);
+    white-space: nowrap;
+  }
+}

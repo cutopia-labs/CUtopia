@@ -14,6 +14,7 @@ import styles from '../../styles/components/review/CourseSections.module.scss';
 import { usePlanner, useView } from '../../store';
 import { WEEKDAYS_TWO_ABBR } from '../../constants';
 import { CourseInfo, CourseSection, ErrorCardMode } from '../../types';
+import CatalogFreshnessNotice from '../molecules/CatalogFreshnessNotice';
 import ErrorCard from '../molecules/ErrorCard';
 
 type SectionCardProps = {
@@ -132,6 +133,7 @@ const CourseSections: FC<CourseSectionsProps> = ({
   };
   return (
     <div className={styles.courseSections}>
+      <CatalogFreshnessNotice />
       <div className={styles.courseSectionWrapper}>
         {courseSections.map(section => (
           <SectionCard

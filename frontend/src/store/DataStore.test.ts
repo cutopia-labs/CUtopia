@@ -45,6 +45,27 @@ describe('Semester and availability snapshot', () => {
     expect(store.catalogVersion).toBe('second-version');
   });
 
+  it('exposes the source outage notice and clears it after recovery', async () => {
+    const store = new DataStore();
+    const source = {
+      status: 'unavailable',
+      reason: 'unreachable',
+      since: '2026-12-20T02:00:00Z',
+      lastAttemptAt: '2026-12-20T08:00:00Z',
+    };
+    (getCatalogManifest as jest.Mock).mockResolvedValue({
+      ...manifest,
+      source,
+    });
+    (getCatalogObject as jest.Mock).mockResolvedValue(second);
+    await store.getRemoteData('courseList');
+    expect(store.catalogSource).toEqual(source);
+    expect(store.catalogCheckedAt).toBe(Date.parse(manifest.checkedAt));
+    (getCatalogManifest as jest.Mock).mockResolvedValue(manifest);
+    await store.getRemoteData('courseList');
+    expect(store.catalogSource).toBeNull();
+  });
+
   it('retains a coherent previous semester if the new index cannot load', async () => {
     const store = new DataStore();
     store.saveData(first, 'courseList', 'first-index');
