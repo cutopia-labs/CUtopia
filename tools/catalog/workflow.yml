@@ -14,6 +14,11 @@ on:
         required: false
         default: false
         type: boolean
+      all_outcomes:
+        description: Also refresh every course outcome page (normally each subject's come round once a week)
+        required: false
+        default: false
+        type: boolean
 concurrency:
   group: course-catalog-production
   cancel-in-progress: false
@@ -79,11 +84,13 @@ jobs:
           RESUME_RUN: ${{ inputs.resume_run }}
           SCHEDULED_GROUP: ${{ steps.plan.outputs.checkpoint_group }}
           PUBLISH_ONLY: ${{ inputs.publish_only }}
+          ALL_OUTCOMES: ${{ inputs.all_outcomes }}
         run: |
           run_id="${RESUME_RUN:-$GITHUB_RUN_ID}"
           if [ "$GITHUB_EVENT_NAME" = 'schedule' ]; then run_id="$SCHEDULED_GROUP"; fi
           extra=()
           if [ "$PUBLISH_ONLY" = 'true' ]; then extra+=(--publish-only); fi
+          if [ "$ALL_OUTCOMES" = 'true' ]; then extra+=(--all-outcomes); fi
           set +e
           python -u app/tools/catalog/refresh.py \
             --data-dir "$GITHUB_WORKSPACE/data" \

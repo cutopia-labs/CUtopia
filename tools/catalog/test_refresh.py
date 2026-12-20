@@ -221,7 +221,7 @@ class OutageTests(unittest.TestCase):
         import requests
         self.behaviour['BBBB'] = lambda attempt: ('swallow', requests.ConnectionError('dropped')) \
             if attempt == 1 else None
-        _, count, _, partial = self.crawl(probe=MagicMock())
+        _, count, _, partial, _ = self.crawl(probe=MagicMock())
         self.assertEqual((count, partial), (3, []))
         self.assertEqual(self.calls.count('BBBB'), 2)
 
@@ -235,7 +235,7 @@ class OutageTests(unittest.TestCase):
     def test_one_failing_page_with_a_live_source_keeps_previous_behaviour(self):
         import requests
         self.behaviour['BBBB'] = lambda attempt: ('swallow', requests.ReadTimeout('slow page'))
-        _, count, _, partial = self.crawl(probe=lambda: ['AAAA', 'BBBB', 'CCCC'])
+        _, count, _, partial, _ = self.crawl(probe=lambda: ['AAAA', 'BBBB', 'CCCC'])
         self.assertEqual((count, partial), (3, ['BBBB']))
 
 
@@ -396,7 +396,7 @@ class CheckpointTests(unittest.TestCase):
                 self.assertEqual(checked, ['AAAA', 'BBBB'])
 
                 maintenance = False
-                output, count, observed, partial = run('recovery')
+                output, count, observed, partial, _ = run('recovery')
 
             self.assertEqual(checked, ['AAAA', 'BBBB', 'BBBB', 'CCCC'])
             self.assertEqual(count, 3)
@@ -572,6 +572,152 @@ class PlanningTermTests(unittest.TestCase):
         rows = json.loads(path.read_text())['TEST']
         self.assertEqual(rows[0]['o'], 1)
         self.assertNotIn('o', rows[1])
+
+
+class CrawlLoadTests(unittest.TestCase):
+    """Daily runs read every schedule but only a weekly share of outcome pages."""
+
+    def test_each_subject_refreshes_outcomes_exactly_once_a_week(self):
+        subjects = ['ACCT', 'CSCI', 'ENGG', 'MATH', 'UGFH', 'ZZZZ']
+        for start in (date(2026, 12, 20), date(2027, 1, 11)):
+            week = [start + timedelta(days=offset) for offset in range(7)]
+            for subject in subjects:
+                with self.subTest(subject=subject, start=start):
+                    self.assertEqual(sum(refresh.outcome_due(subject, day) for day in week), 1)
+
+    def test_skipped_outcome_pages_keep_published_values(self):
+        baseline = {'1000': {'code': '1000', 'outcome': 'old', 'syllabus': 'S', 'assessments': {'Exam': '100'}},
+                    '2000': {'code': '2000', 'outcome': 'kept'}}
+        rows = [{'code': '1000', 'title': 'Skipped', 'terms': {}},
+                {'code': '2000', 'title': 'Fetched', 'outcome': 'new'},
+                {'code': '3000', 'title': 'Not published before'}]
+        self.assertEqual(refresh.carry_outcomes(rows, baseline), 1)
+        self.assertEqual(rows[0], {'code': '1000', 'title': 'Skipped', 'terms': {},
+                                   'outcome': 'old', 'syllabus': 'S', 'assessments': {'Exam': '100'}})
+        self.assertEqual(rows[1]['outcome'], 'new')
+        self.assertNotIn('outcome', rows[2])
+
+    def test_pacer_spaces_requests_from_all_workers(self):
+        now = [100.0]
+        slept = []
+
+        def sleep(seconds):
+            slept.append(round(seconds, 3))
+            now[0] += seconds
+
+        pacer = refresh.Pacer(0.3, clock=lambda: now[0], sleep=sleep)
+        for _ in range(3):
+            pacer.wait()
+        now[0] += 5
+        pacer.wait()
+        self.assertEqual(slept, [0.3, 0.3])
+        refresh.Pacer(0, clock=MagicMock(side_effect=AssertionError), sleep=sleep).wait()
+
+    def crawl(self, baseline, all_outcomes=False, due=False):
+        fetched = []
+
+        class Scraper:
+            def __init__(self, dirname, timestamp, **kwargs):
+                self.root = Path(dirname) / timestamp
+                (self.root / 'courses').mkdir(parents=True, exist_ok=True)
+                self.log_file = StringIO()
+                self.sess = MagicMock()
+                self.get_captcha = MagicMock()
+                self.course_url = 'https://example.test/catalog'
+
+            def search_subject(self, code):
+                rows = []
+                for number in ('1000', '2000'):
+                    row = {'code': number, 'title': f'Course {number}', 'terms': {'2026-27 Term 2': {}}}
+                    if self.fetch_outcome(code + number):
+                        fetched.append(code + number)
+                        row.update(outcome='new', syllabus='new')
+                    rows.append(row)
+                (self.root / 'courses' / f'{code}.json').write_text(json.dumps(rows))
+
+            def generate_stat(self):
+                (self.root / 'derived').mkdir(exist_ok=True)
+                (self.root / 'derived' / 'faculty_subjects.json').write_text('{}')
+
+        module = ModuleType('cuscraper')
+        module.CourseScraper = Scraper
+        cwd, search_path = Path.cwd(), sys.path[:]
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp) / 'data'
+            (data / 'courses').mkdir(parents=True)
+            (data / 'derived').mkdir()
+            (data / 'derived' / 'faculty_subjects.json').write_text('{}')
+            (data / 'courses' / 'AAAA.json').write_text(json.dumps(baseline))
+            (Path(tmp) / 'work').mkdir()
+            s3 = MemoryS3()
+            try:
+                with patch.dict(sys.modules, {'cuscraper': module}), \
+                        patch.object(refresh, 'load_subject_codes', return_value=['AAAA']), \
+                        patch.object(refresh, 'outcome_due', return_value=due):
+                    output, _, _, _, stats = refresh.crawl(
+                        s3, 'catalog', data, Path(tmp) / 'work', 'group', '2026-27 Term 2', None, 1,
+                        all_outcomes=all_outcomes)
+                rows = json.loads((output / 'courses' / 'AAAA.json').read_text())
+                saved = json.loads(s3.objects['checkpoints/group/AAAA.json'])['courses']
+            finally:
+                os.chdir(cwd)
+                sys.path[:] = search_path
+        return fetched, rows, saved, stats
+
+    def test_off_day_reads_schedules_but_reuses_outcome_pages(self):
+        baseline = [{'code': '1000', 'title': 'Course 1000', 'outcome': 'old', 'syllabus': 'old'}]
+        fetched, rows, saved, stats = self.crawl(baseline)
+        # 2000 is new, so its outcome page is fetched even on an off day.
+        self.assertEqual(fetched, ['AAAA2000'])
+        self.assertEqual([(row['code'], row['outcome'], 'terms' in row) for row in rows],
+                         [('1000', 'old', True), ('2000', 'new', True)])
+        self.assertEqual(saved, rows)
+        self.assertEqual(stats, {'subjectsRefreshed': 0, 'coursesCarried': 1})
+
+    def test_rotation_day_and_manual_override_refresh_every_outcome_page(self):
+        baseline = [{'code': '1000', 'title': 'Course 1000', 'outcome': 'old', 'syllabus': 'old'}]
+        for options in ({'due': True}, {'all_outcomes': True}):
+            with self.subTest(**options):
+                fetched, rows, _, stats = self.crawl(baseline, **options)
+                self.assertEqual(fetched, ['AAAA1000', 'AAAA2000'])
+                self.assertEqual([row['outcome'] for row in rows], ['new', 'new'])
+                self.assertEqual(stats, {'subjectsRefreshed': 1, 'coursesCarried': 0})
+
+
+@unittest.skipUnless(importlib.util.find_spec('ddddocr'), 'needs the scraper requirements')
+class ScraperOutcomeHookTests(unittest.TestCase):
+    PAGE = """<html><body>
+      <span id="uc_course_lbl_acad_career">Undergraduate</span><span id="uc_course_lbl_units">3</span>
+      <span id="uc_course_lbl_grading_basis">Graded</span><span id="uc_course_lbl_component">LEC</span>
+      <span id="uc_course_lbl_campus">Main</span><span id="uc_course_lbl_acad_group">ENF</span>
+      <span id="uc_course_lbl_crse_descrlong">About</span>
+      <select id="uc_course_ddl_class_term"><option value="2290" selected>2026-27 Term 2</option></select>
+      <input id="__VIEWSTATEFIELDCOUNT" value="1"/><input id="__EVENTVALIDATION" value="e"/>
+      <input id="__VIEWSTATEGENERATOR" value="g"/><input id="__VIEWSTATE" value="v"/>
+      <input id="hf_course_offer_nbr" value="1"/><input id="hf_course_id" value="2"/>
+    </body></html>"""
+
+    def test_skipped_outcome_page_is_not_requested_and_leaves_fields_out(self):
+        cwd, search_path = Path.cwd(), sys.path[:]
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scraper'))
+        with tempfile.TemporaryDirectory() as tmp:
+            os.chdir(tmp)
+            try:
+                from cuscraper import CourseScraper, OUTCOME_FIELDS
+                scraper = CourseScraper(merge_dir=tmp, timestamp='test')
+                scraper.sess = MagicMock()
+                scraper.fetch_outcome = lambda course_id: course_id != 'TEST1000'
+                detail = scraper.parse_course_detail(self.PAGE, 'TEST1000')
+                scraper.sess.post.assert_not_called()
+                self.assertEqual(detail['units'], '3')
+                self.assertFalse(set(OUTCOME_FIELDS) & set(detail))
+                self.assertEqual(set(OUTCOME_FIELDS), set(refresh.OUTCOME_FIELDS))
+                scraper.parse_course_detail(self.PAGE, 'TEST2000')
+                self.assertIn('btn_course_outcome', scraper.sess.post.call_args.kwargs['data'])
+                scraper.log_file.close()
+            finally:
+                os.chdir(cwd)
+                sys.path[:] = search_path
 
 
 if __name__ == '__main__':

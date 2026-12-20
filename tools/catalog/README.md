@@ -4,8 +4,29 @@ The data repository runs `workflow.yml` daily at 04:23 Hong Kong time. Automatic
 recovery runs are scheduled for 10:53, 16:53 and 22:53 HKT. They skip the crawl
 when the published manifest confirms a full crawl within the last 24 hours.
 Manual runs are also supported. Application code and the scraper are pinned to
-reviewed revisions. GitHub concurrency serializes runs, and four bounded crawler
-workers fetch subjects over HTTPS with timeouts and retries.
+reviewed revisions. GitHub concurrency serializes runs, and two crawler workers
+fetch subjects over HTTPS with timeouts and retries.
+
+## Crawl load
+
+The official catalog is public but captcha-gated, so the crawler stays light
+enough not to invite a tougher captcha, a firewall or a login wall:
+
+- **Pacing.** Requests from all workers are spaced at least 0.3 seconds apart
+  (`--request-interval`), about three a second. Responses 429, 502, 503 and
+  504 are retried with backoff, honouring `Retry-After` up to 60 seconds.
+- **Schedules daily, outcome pages weekly.** Every run reads every course's
+  class schedule, so add/drop changes appear the next day. A course's separate
+  "Course Outcome" page (learning outcomes, syllabus, readings, assessments)
+  changes rarely: each subject refreshes those pages on one fixed day of the
+  week, picked by a hash of its code, and other days keep the last published
+  values. New courses, and courses without outcome fields yet, always fetch
+  the page. Dispatch with `all_outcomes` (`--all-outcomes`) to refresh every
+  outcome page at once, for example after the registry updates syllabi.
+
+A daily run sends roughly 13,000 requests (down from about 21,000) and takes
+about an hour. `last-update.json` reports `outcomeRefresh`: the subjects that
+refreshed outcome pages and the courses that kept earlier values.
 
 The publisher uses GitHub OIDC and a role limited to the catalog bucket. No Atlas,
 SMTP or application deployment credentials are needed. Checkpoints are private

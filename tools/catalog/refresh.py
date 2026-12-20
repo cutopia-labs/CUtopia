@@ -310,6 +310,51 @@ def load_subject_codes(session, url, delays=(0, 15, 30)):
                 raise
 
 
+# Read from each course's separate "Course Outcome" page (cuscraper.OUTCOME_FIELDS).
+OUTCOME_FIELDS = ('outcome', 'syllabus', 'required_readings', 'recommended_readings', 'assessments')
+# Outcome pages change far less often than class schedules: each subject's are
+# refreshed one day in this many, so a daily run reads about half the pages.
+OUTCOME_PERIOD_DAYS = 7
+
+
+def outcome_due(subject, day, period=OUTCOME_PERIOD_DAYS):
+    """Whether `subject` refreshes its outcome pages on `day`; a stable weekly slot per subject."""
+    return day.toordinal() % period == int(hashlib.sha256(subject.encode()).hexdigest(), 16) % period
+
+
+def carry_outcomes(rows, baseline):
+    """Give courses whose outcome page was skipped their last published outcome fields."""
+    carried = 0
+    for row in rows:
+        previous = baseline.get(row['code'])
+        if 'outcome' in row or previous is None:
+            continue
+        row.update({key: previous[key] for key in OUTCOME_FIELDS if key in previous})
+        carried += 1
+    return carried
+
+
+class Pacer:
+    """Space requests from every worker at least `interval` seconds apart."""
+
+    def __init__(self, interval, clock=time.monotonic, sleep=time.sleep):
+        self.interval = interval
+        self.clock = clock
+        self.sleep = sleep
+        self.lock = threading.Lock()
+        self.next_at = None
+
+    def wait(self):
+        if self.interval <= 0:
+            return
+        with self.lock:
+            now = self.clock()
+            start = now if self.next_at is None else max(now, self.next_at)
+            self.next_at = start + self.interval
+        if start > now:
+            self.sleep(start - now)
+
+
 def read_checkpoint(saved, expected_state, subject, earliest, now):
     if (not isinstance(saved, dict) or saved.get('subject') != subject or
             not isinstance(saved.get('courses'), list) or
@@ -352,7 +397,8 @@ def source_status(source, last_full_crawl, today=None):
     return status
 
 
-def crawl(s3, bucket, data, work, run_id, current_term, previous, workers):
+def crawl(s3, bucket, data, work, run_id, current_term, previous, workers,
+          request_interval=0.0, all_outcomes=False):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scraper'))
     from cuscraper import CourseScraper
     from requests.adapters import HTTPAdapter
@@ -363,9 +409,16 @@ def crawl(s3, bucket, data, work, run_id, current_term, previous, workers):
         (Path(__file__).resolve().parents[1] / 'scraper/cuscraper/__init__.py').read_bytes() +
         (Path(__file__).resolve().parents[1] / 'scraper/cuscraper/utils.py').read_bytes()
     ).hexdigest()
+    class BoundedRetry(Retry):
+        # Honour Retry-After, but never let one response stall a worker for long.
+        def get_retry_after(self, response):
+            seconds = super().get_retry_after(response)
+            return None if seconds is None else min(seconds, 60)
+
     output = work / 'crawl/catalog'
     os.chdir(work)
     local = threading.local()
+    pacer = Pacer(request_interval)
 
     def make_scraper(retries=2):
         cs = CourseScraper(current_term=current_term, merge_dir=str(data),
@@ -378,6 +431,7 @@ def crawl(s3, bucket, data, work, run_id, current_term, previous, workers):
 
         def timed_request(method, url, **kwargs):
             kwargs.setdefault('timeout', (10, 30))
+            pacer.wait()
             try:
                 response = request(method, url.replace('http://', 'https://'), **kwargs)
                 if urlsplit(response.url).path.lower() == '/maintenance.html':
@@ -392,7 +446,11 @@ def crawl(s3, bucket, data, work, run_id, current_term, previous, workers):
             return response
 
         cs.sess.request = timed_request
-        cs.sess.mount('https://', HTTPAdapter(max_retries=Retry(total=retries, backoff_factor=1, allowed_methods=None)))
+        # Back off when the server says it is busy, honouring Retry-After. The
+        # last response is returned, not raised, so outages still classify.
+        cs.sess.mount('https://', HTTPAdapter(max_retries=BoundedRetry(
+            total=retries, backoff_factor=1, allowed_methods=None, status_forcelist=(429, 502, 503, 504),
+            respect_retry_after_header=True, raise_on_status=False)))
         captcha = cs.get_captcha
 
         def bounded_captcha(soup, manual=False):
@@ -414,6 +472,7 @@ def crawl(s3, bucket, data, work, run_id, current_term, previous, workers):
                       'baselineCheckedAt': previous['checkedAt'] if previous else None,
                       'currentTerm': current_term}
     started_at = datetime.now(timezone.utc)
+    rotation_day = started_at.astimezone(ZoneInfo('Asia/Hong_Kong')).date()
     earliest = started_at - timedelta(hours=24)
     if previous:
         previous_checked = datetime.fromisoformat(previous['checkedAt'].replace('Z', '+00:00'))
@@ -423,6 +482,7 @@ def crawl(s3, bucket, data, work, run_id, current_term, previous, workers):
     lock = threading.Lock()
     outage = []
     partial = []
+    outcomes = {'subjectsRefreshed': 0, 'coursesCarried': 0}
 
     def progress(message):
         nonlocal done
@@ -461,12 +521,22 @@ def crawl(s3, bucket, data, work, run_id, current_term, previous, workers):
             progress('Resumed')
             return checked_at
 
+        baseline_path = data / 'courses' / (code + '.json')
+        baseline = ({row['code']: row for row in json.loads(baseline_path.read_text())}
+                    if baseline_path.is_file() else {})
+        # New courses, and courses never given outcome fields, always fetch the page.
+        refresh_outcomes = all_outcomes or outcome_due(code, rotation_day)
+
+        def fetch_outcome(course_id):
+            return refresh_outcomes or 'outcome' not in baseline.get(course_id[len(code):], {})
+
         for attempt in range(3):
             if outage:
                 raise outage[0]
             if not hasattr(local, 'scraper'):
                 local.scraper = make_scraper()
             cs = local.scraper
+            cs.fetch_outcome = fetch_outcome
             cs.auto_captcha_attempts = 0
             cs.log_file.seek(0)
             cs.log_file.truncate()
@@ -506,6 +576,12 @@ def crawl(s3, bucket, data, work, run_id, current_term, previous, workers):
                 print(f'Saved {code} after repeated request errors: {swallowed!r}'[:300],
                       file=sys.__stderr__, flush=True)
 
+            carried = carry_outcomes(rows, baseline)
+            if carried:
+                path.write_bytes(canonical(rows))
+            with lock:
+                outcomes['coursesCarried'] += carried
+                outcomes['subjectsRefreshed'] += refresh_outcomes
             s3.put_object(Bucket=bucket, Key=key,
                           Body=canonical({**expected_state, 'subject': code, 'courses': rows,
                                           'checkedAt': checked_at.isoformat()}),
@@ -530,7 +606,7 @@ def crawl(s3, bucket, data, work, run_id, current_term, previous, workers):
         faculties.setdefault(faculty, []).extend(code for code in codes if code not in assigned)
         faculties[faculty] = sorted(set(faculties[faculty]))
     faculty_file.write_bytes(canonical(faculties))
-    return output, len(expected), iso(checked_at), sorted(partial)
+    return output, len(expected), iso(checked_at), sorted(partial), outcomes
 
 
 def main():
@@ -539,7 +615,13 @@ def main():
     parser.add_argument('--bucket', required=True)
     parser.add_argument('--current-term')
     parser.add_argument('--run-id', default=datetime.now(timezone.utc).strftime('%Y-%m-%d'))
-    parser.add_argument('--workers', type=int, default=4, choices=range(1, 7))
+    # Two workers, at most about three requests a second: gentle on a public,
+    # captcha-gated site, and still finishes a daily run in about an hour.
+    parser.add_argument('--workers', type=int, default=2, choices=range(1, 7))
+    parser.add_argument('--request-interval', type=float, default=0.3,
+                        help='minimum seconds between requests across all workers')
+    parser.add_argument('--all-outcomes', action='store_true',
+                        help='refresh every course outcome page, not only today\'s rotation')
     parser.add_argument('--publish-only', action='store_true')
     args = parser.parse_args()
     if not re.fullmatch('[a-zA-Z0-9._-]{1,80}', args.run_id):
@@ -559,13 +641,15 @@ def main():
     with tempfile.TemporaryDirectory(prefix='cutopia-catalog-') as temporary:
         work = Path(temporary)
         partial = []
+        outcomes = None
         if args.publish_only:
             output, count = data, 0
             checked_at = previous['checkedAt'] if previous else None
         else:
             try:
-                output, count, checked_at, partial = crawl(
-                    s3, args.bucket, data, work, args.run_id, current_term, previous, args.workers)
+                output, count, checked_at, partial, outcomes = crawl(
+                    s3, args.bucket, data, work, args.run_id, current_term, previous, args.workers,
+                    request_interval=args.request_interval, all_outcomes=args.all_outcomes)
             except SourceUnavailable as failure:
                 # Skip validation and publication: users keep the last verified
                 # snapshot, and the health check can tell why it is not newer.
@@ -589,7 +673,7 @@ def main():
                   'checkedAt': manifest['checkedAt'], 'changed': changed, 'runId': args.run_id,
                   'currentTerm': current_term, 'availableTerms': manifest['availableTerms'],
                   'termSelection': selection_reason, 'publicationMode': 'publish-only' if args.publish_only else 'full-crawl',
-                  'subjectsWithRequestErrors': partial}
+                  'subjectsWithRequestErrors': partial, 'outcomeRefresh': outcomes}
         (data / 'last-update.json').write_text(json.dumps(report, indent=2) + '\n')
         if not args.publish_only:
             status = source_status(None, manifest['checkedAt'])
