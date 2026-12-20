@@ -568,7 +568,7 @@ def main():
                     s3, args.bucket, data, work, args.run_id, current_term, previous, args.workers)
             except SourceUnavailable as failure:
                 # Skip validation and publication: users keep the last verified
-                # snapshot, and the app can say why it is not newer.
+                # snapshot, and the health check can tell why it is not newer.
                 source = record_outage(s3, args.bucket, previous, etag, failure)
                 status = source_status(source, previous['checkedAt'] if previous else None)
                 (data / 'source-status.json').write_text(json.dumps(status, indent=2) + '\n')

@@ -142,7 +142,7 @@ jobs:
               "- Unavailable since: \(.since)\n" +
               "- Last checked: \($now) ([run](\($run)))\n" +
               "- Live snapshot: full crawl at \(.lastFullCrawlAt)\n\n" +
-              "The site keeps serving that snapshot and tells users when it is stale. " +
+              "The site keeps serving that snapshot. " +
               "Scheduled runs keep probing about every six hours, and the first successful " +
               "full crawl closes this issue. See *Source outages* in " +
               "`tools/catalog/README.md` of cutopia-labs/CUtopia for options."' \

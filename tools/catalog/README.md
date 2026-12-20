@@ -137,9 +137,9 @@ quarter in total.
   maintenance page): the run stops before crawling, validating or publishing.
   `refresh.py` exits with status 75, and the workflow ends green with a warning.
   The live manifest keeps its version, objects and `checkedAt` and gains
-  `source: {status: "unavailable", reason, since, lastAttemptAt}`. The app uses
-  this to tell users that schedules may be out of date. `source-status.json`
-  is committed to the data repository, and one issue labelled
+  `source: {status: "unavailable", reason, since, lastAttemptAt}`, which the
+  health check uses to tell a known outage from a stalled pipeline. The app
+  does not display it. `source-status.json` is committed to the data repository, and one issue labelled
   `catalog-source-outage` is opened (later runs update it rather than comment).
 - **Source fails mid-crawl**: completed subjects stay in the checkpoint group
   for that Hong Kong date. A subject that keeps failing on network errors
