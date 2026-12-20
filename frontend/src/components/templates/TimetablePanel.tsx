@@ -10,7 +10,6 @@ import {
   AiOutlineShareAlt,
   AiOutlineSync,
 } from 'react-icons/ai';
-import html2canvas from 'html2canvas';
 
 import { BiExport } from 'react-icons/bi';
 import styles from '../../styles/components/templates/TimetablePanel.module.scss';
@@ -50,6 +49,8 @@ const saveAs = (uri: string, filename: string) => {
 const screenShotTimetable = async (el: HTMLDivElement) => {
   if (!el) return;
   try {
+    // Loaded on demand: most visits never export an image.
+    const { default: html2canvas } = await import('html2canvas');
     const canvas = await html2canvas(el, {
       // add styles for the screenshot
       onclone: el => {

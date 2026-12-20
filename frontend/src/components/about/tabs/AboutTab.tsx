@@ -52,7 +52,7 @@ const AboutTab: FC = observer(() => {
         </p>
         <p>
           The courses information is fetched and parsed from{' '}
-          <Link href="http://rgsntl.rgs.cuhk.edu.hk/aqs_prd_applx/Public/tt_dsp_crse_catalog.aspx">
+          <Link href="https://rgsntl.rgs.cuhk.edu.hk/aqs_prd_applx/Public/tt_dsp_crse_catalog.aspx">
             Browse Course Catalog
           </Link>{' '}
           using a{' '}

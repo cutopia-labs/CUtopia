@@ -2,14 +2,20 @@ name: Daily course catalog
 on:
   schedule:
     - cron: '23 20 * * *'
+    - cron: '53 2,8,14 * * *'
   workflow_dispatch:
     inputs:
       resume_run:
-        description: Optional failed run ID to resume
+        description: Optional checkpoint group from a failed run (see the refresh log)
         required: false
         type: string
       publish_only:
         description: Reapply term policy to the latest validated data without crawling
+        required: false
+        default: false
+        type: boolean
+      all_outcomes:
+        description: Also refresh every course outcome page (normally each subject's come round once a week)
         required: false
         default: false
         type: boolean
@@ -19,6 +25,7 @@ concurrency:
 permissions:
   contents: write
   id-token: write
+  issues: write
 jobs:
   refresh:
     runs-on: ubuntu-22.04
@@ -26,16 +33,32 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          path: data
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-        with:
           repository: cutopia-labs/CUtopia
           ref: ${{ vars.CATALOG_UPDATER_REF }}
           path: app
           persist-credentials: false
+      - name: Decide whether recovery is needed
+        id: plan
+        env:
+          SCHEDULE: ${{ github.event.schedule }}
+        run: |
+          scheduled_group="scheduled-$(TZ=Asia/Hong_Kong date +%F)"
+          echo "checkpoint_group=$scheduled_group" >> "$GITHUB_OUTPUT"
+          if [ "$SCHEDULE" = '53 2,8,14 * * *' ] &&
+            python3 -u app/tools/catalog/check.py --fresh-within 24; then
+            echo "refresh=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "refresh=true" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        if: steps.plan.outputs.refresh == 'true'
+        with:
+          path: data
       - name: Load pinned scraper
+        if: steps.plan.outputs.refresh == 'true'
         run: git -C app submodule update --init --depth 1 tools/scraper
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        if: steps.plan.outputs.refresh == 'true'
         with:
           python-version: '3.10'
           cache: pip
@@ -43,42 +66,113 @@ jobs:
             app/tools/catalog/requirements.txt
             app/tools/scraper/requirements.txt
       - name: Install crawler
+        if: steps.plan.outputs.refresh == 'true'
         run: pip install -r app/tools/catalog/requirements.txt
       - name: Test publication invariants
+        if: steps.plan.outputs.refresh == 'true'
         run: python -m unittest discover -s app/tools/catalog -p 'test_*.py'
       - uses: aws-actions/configure-aws-credentials@ff717079ee2060e4bcee96c4779b553acc87447c
+        if: steps.plan.outputs.refresh == 'true'
         with:
           role-to-assume: ${{ vars.CATALOG_PUBLISHER_ROLE }}
           aws-region: ap-southeast-1
           role-duration-seconds: 7200
       - name: Refresh, validate and publish data
+        id: publish
+        if: steps.plan.outputs.refresh == 'true'
         env:
           RESUME_RUN: ${{ inputs.resume_run }}
+          SCHEDULED_GROUP: ${{ steps.plan.outputs.checkpoint_group }}
           PUBLISH_ONLY: ${{ inputs.publish_only }}
+          ALL_OUTCOMES: ${{ inputs.all_outcomes }}
         run: |
+          run_id="${RESUME_RUN:-$GITHUB_RUN_ID}"
+          if [ "$GITHUB_EVENT_NAME" = 'schedule' ]; then run_id="$SCHEDULED_GROUP"; fi
           extra=()
           if [ "$PUBLISH_ONLY" = 'true' ]; then extra+=(--publish-only); fi
+          if [ "$ALL_OUTCOMES" = 'true' ]; then extra+=(--all-outcomes); fi
+          set +e
           python -u app/tools/catalog/refresh.py \
             --data-dir "$GITHUB_WORKSPACE/data" \
             --bucket "${{ vars.CATALOG_BUCKET }}" \
-            --run-id "${RESUME_RUN:-$GITHUB_RUN_ID}" "${extra[@]}"
+            --run-id "$run_id" "${extra[@]}"
+          status=$?
+          set -e
+          # 75: the official catalog is down. Nothing was crawled or published,
+          # users keep the last verified snapshot, and the next run retries.
+          if [ "$status" -eq 75 ]; then
+            echo "result=unavailable" >> "$GITHUB_OUTPUT"
+            echo "::warning title=Official catalog unavailable::Skipped crawling and publishing; the last verified snapshot stays live. The next scheduled run retries."
+            exit 0
+          fi
+          if [ "$status" -eq 0 ]; then echo "result=published" >> "$GITHUB_OUTPUT"; fi
+          exit "$status"
       - name: Record checked data and freshness
+        if: steps.publish.outputs.result != ''
         working-directory: data
+        env:
+          RESULT: ${{ steps.publish.outputs.result }}
         run: |
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          git add courses derived resources last-update.json
+          if [ "$RESULT" = 'published' ]; then
+            git add courses derived resources last-update.json
+            message='chore: daily catalog refresh'
+          else
+            message='chore: record catalog source outage'
+          fi
+          # The status file changes at most once a day during an outage, which
+          # also keeps scheduled workflows from being disabled for inactivity.
+          if test -f source-status.json; then git add source-status.json; fi
           if ! git diff --cached --quiet; then
-            git commit -m 'chore: daily catalog refresh'
+            git commit -m "$message"
             git push
           fi
       - name: Verify public delivery of this publication
+        if: steps.publish.outputs.result == 'published'
         run: python -u app/tools/catalog/check.py --expected-report data/last-update.json --attempts 7
-      - name: Publish run summary
-        if: always()
+      - name: Track source outage
+        if: ${{ !cancelled() && steps.publish.outputs.result != '' && !inputs.publish_only }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RESULT: ${{ steps.publish.outputs.result }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
-          if test -f data/last-update.json; then
-            echo '```json' >> "$GITHUB_STEP_SUMMARY"
-            cat data/last-update.json >> "$GITHUB_STEP_SUMMARY"
-            echo '```' >> "$GITHUB_STEP_SUMMARY"
+          # One open issue per outage: opened once, kept current, closed on recovery.
+          label=catalog-source-outage
+          open=$(gh issue list --repo "$GITHUB_REPOSITORY" --label "$label" --state open \
+            --json number --jq '.[0].number // empty')
+          if [ "$RESULT" = 'unavailable' ]; then
+            body=$(jq -r --arg run "$RUN_URL" --arg now "$(date -u +%FT%TZ)" '
+              "The daily refresh cannot reach the official CUHK teaching timetable (`\(.reason)`), " +
+              "so it skipped crawling and publishing.\n\n" +
+              "- Unavailable since: \(.since)\n" +
+              "- Last checked: \($now) ([run](\($run)))\n" +
+              "- Live snapshot: full crawl at \(.lastFullCrawlAt)\n\n" +
+              "The site keeps serving that snapshot. " +
+              "Scheduled runs keep probing about every six hours, and the first successful " +
+              "full crawl closes this issue. See *Source outages* in " +
+              "`tools/catalog/README.md` of cutopia-labs/CUtopia for options."' \
+              data/source-status.json)
+            if [ -z "$open" ]; then
+              gh label create "$label" --repo "$GITHUB_REPOSITORY" --color B60205 \
+                --description 'The official course catalog is unreachable' --force
+              gh issue create --repo "$GITHUB_REPOSITORY" --label "$label" \
+                --title 'Official course catalog is unavailable' --body "$body"
+            else
+              gh issue edit "$open" --repo "$GITHUB_REPOSITORY" --body "$body"
+            fi
+          elif [ -n "$open" ]; then
+            gh issue close "$open" --repo "$GITHUB_REPOSITORY" \
+              --comment "The official catalog is reachable again: $RUN_URL published a full crawl."
           fi
+      - name: Publish run summary
+        if: always() && steps.publish.outcome == 'success'
+        run: |
+          for file in data/last-update.json data/source-status.json; do
+            if test -f "$file"; then
+              echo '```json' >> "$GITHUB_STEP_SUMMARY"
+              cat "$file" >> "$GITHUB_STEP_SUMMARY"
+              echo '```' >> "$GITHUB_STEP_SUMMARY"
+            fi
+          done

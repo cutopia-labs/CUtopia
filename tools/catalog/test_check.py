@@ -72,12 +72,54 @@ class DeliveryTests(unittest.TestCase):
         self.assertEqual(result['offeredCourses'], 600)
         self.assertEqual(len(result['verifiedCourses']), 5)
 
+    def test_manifest_only_gate_can_skip_a_recent_full_crawl(self):
+        with patch.object(check, 'fetch', wraps=self.fetch) as fetch:
+            self.assertLess(check.manifest_age(check.BASE_URL, 24), 1)
+            fetch.assert_called_once_with(check.BASE_URL + '/manifest.json')
+
+    def test_manifest_only_gate_requests_recovery_after_a_missed_day(self):
+        self.manifest['checkedAt'] = (datetime.now(timezone.utc) - timedelta(hours=25)).isoformat()
+        with patch.object(check, 'fetch', self.fetch):
+            with self.assertRaisesRegex(ValueError, 'last full crawl'):
+                check.manifest_age(check.BASE_URL, 24)
+
     def test_rejects_stale_or_future_crawl_timestamps(self):
         now = datetime.now(timezone.utc)
         for delta in (timedelta(hours=-37), timedelta(hours=1)):
             self.manifest['checkedAt'] = (now + delta).isoformat()
             with self.assertRaisesRegex(ValueError, 'last full crawl'):
                 self.run_check()
+
+    def outage(self, attempted_hours_ago, crawled_hours_ago=400):
+        now = datetime.now(timezone.utc)
+        self.manifest['checkedAt'] = (now - timedelta(hours=crawled_hours_ago)).isoformat()
+        self.manifest['source'] = {
+            'status': 'unavailable', 'reason': 'unreachable',
+            'since': (now - timedelta(hours=300)).isoformat(),
+            'lastAttemptAt': (now - timedelta(hours=attempted_hours_ago)).isoformat()}
+
+    def test_known_source_outage_passes_with_the_reason_after_verifying_delivery(self):
+        self.outage(attempted_hours_ago=5)
+        result = self.run_check()
+        self.assertEqual(result['staleBecause']['reason'], 'unreachable')
+        self.assertEqual(len(result['verifiedCourses']), 5)
+
+    def test_outage_notice_does_not_excuse_a_stopped_refresh_job(self):
+        self.outage(attempted_hours_ago=40)
+        with self.assertRaisesRegex(ValueError, 'last full crawl'):
+            self.run_check()
+
+    def test_outage_does_not_hide_broken_delivery(self):
+        self.outage(attempted_hours_ago=5)
+        self.headers = {}
+        with self.assertRaisesRegex(ValueError, 'browser origin'):
+            self.run_check()
+
+    def test_recovery_runs_still_crawl_during_a_known_outage(self):
+        self.outage(attempted_hours_ago=5, crawled_hours_ago=30)
+        with patch.object(check, 'fetch', self.fetch):
+            with self.assertRaisesRegex(ValueError, 'last full crawl'):
+                check.manifest_age(check.BASE_URL, 24)
 
     def test_rejects_browser_cors_failure(self):
         self.headers = {}

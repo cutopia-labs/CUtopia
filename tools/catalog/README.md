@@ -1,15 +1,42 @@
 # Daily course catalog
 
-The data repository runs `workflow.yml` daily at 04:23 Hong Kong time and supports
-manual runs. Application code and the scraper are pinned to reviewed revisions.
-GitHub concurrency serializes complete runs; four bounded crawler workers fetch
-subjects, with HTTPS, request timeouts, bounded captcha attempts and retries.
+The data repository runs `workflow.yml` daily at 04:23 Hong Kong time. Automatic
+recovery runs are scheduled for 10:53, 16:53 and 22:53 HKT. They skip the crawl
+when the published manifest confirms a full crawl within the last 24 hours.
+Manual runs are also supported. Application code and the scraper are pinned to
+reviewed revisions. GitHub concurrency serializes runs, and two crawler workers
+fetch subjects over HTTPS with timeouts and retries.
+
+## Crawl load
+
+The official catalog is public but captcha-gated, so the crawler stays light
+enough not to invite a tougher captcha, a firewall or a login wall:
+
+- **Pacing.** Requests from all workers are spaced at least 0.3 seconds apart
+  (`--request-interval`), about three a second. Responses 429, 502, 503 and
+  504 are retried with backoff, honouring `Retry-After` up to 60 seconds.
+- **Schedules daily, outcome pages weekly.** Every run reads every course's
+  class schedule, so add/drop changes appear the next day. A course's separate
+  "Course Outcome" page (learning outcomes, syllabus, readings, assessments)
+  changes rarely: each subject refreshes those pages on one fixed day of the
+  week, picked by a hash of its code, and other days keep the last published
+  values. New courses, and courses without outcome fields yet, always fetch
+  the page. Dispatch with `all_outcomes` (`--all-outcomes`) to refresh every
+  outcome page at once, for example after the registry updates syllabi.
+
+A daily run sends roughly 13,000 requests (down from about 21,000) and takes
+about an hour. `last-update.json` reports `outcomeRefresh`: the subjects that
+refreshed outcome pages and the courses that kept earlier values.
 
 The publisher uses GitHub OIDC and a role limited to the catalog bucket. No Atlas,
 SMTP or application deployment credentials are needed. Checkpoints are private
 under `checkpoints/<run-id>/`; only `published/` is accessible through CloudFront.
-Checkpoints expire after 14 days. Use the failed workflow run ID as `resume_run`
-to restore validated subjects with matching scraper, term and baseline versions.
+Scheduled runs on the same Hong Kong date share a checkpoint group. Use the
+group shown in the refresh log as `resume_run` to resume manually. A checkpoint
+must match the scraper, term and baseline versions, be newer than the previous
+full crawl, and be less than 24 hours old. An incomplete crawl never advances
+the manifest. When a run resumes, `checkedAt` reflects when its oldest subject
+was checked. S3 expires checkpoint files after 14 days.
 
 Every successful crawl validates directory membership, historical identifiers and
 instructors, indexes, meeting arrays and unexpected offering reductions. Errors
@@ -46,10 +73,10 @@ For routine maintenance:
 
 - Check the latest workflow result and `https://data.cutopia.app/manifest.json`.
   `checkedAt` advances after every successful full crawl, even with unchanged
-  course content. GitHub may delay scheduled runs; 04:23 is a target start time.
-- If a run fails, inspect its logs and dispatch the workflow with its run ID in
-  `resume_run`. A changed scraper, term or published baseline invalidates old
-  checkpoints and starts those subjects again.
+  course content. GitHub may delay scheduled runs.
+- If a run fails, inspect its logs. The next recovery window fills in missing
+  subjects automatically. For an immediate retry, dispatch the workflow with
+  the checkpoint group in `resume_run`.
 - The default planning term follows the undergraduate registration policy below.
   `catalog-config.json` can impose an official `termNotBefore` release date or
   explicitly pin `currentTerm` during an exceptional registration arrangement.
@@ -103,7 +130,8 @@ checks delivery every six hours, even if the crawler fails before publication.
 It requires only public HTTP reads and GitHub `contents: read`; it uses no AWS
 credentials, crawler dependencies, database writes or application deployments.
 
-The check fails when the last **full crawl** is over 36 hours old, browser CORS
+The check fails when the last **full crawl** is over 36 hours old (unless the
+refresh job confirmed a source outage in that time; see below), browser CORS
 fails (including conditional HTTP 304 cache revalidation), an immutable object has the wrong hash, sampled search availability differs
 from schedules, or the version-pinned production API returns different course
 sections. It samples five subjects including ACCT, CSCI, ECON, ENGG and MATH when
@@ -111,15 +139,53 @@ offered, plus an inactive course (preferably from AIST) whose API sections must
 also be absent for the default semester. `publish_only` cannot disguise stale
 data by changing `checkedAt`.
 Failures appear as failed GitHub Actions runs; repository notification settings
-control who receives GitHub's failure notifications. This is detection, not a
-guarantee against GitHub scheduling or university website outages. The next daily
-run retries a full crawl automatically; manual checkpoint resume remains
-available for faster recovery. Successful data commits also keep the public
-repository active, avoiding GitHub's 60-day inactivity suspension while updates
-remain healthy. Check workflow activity if the repository has had no successful
-updates for an extended period.
+control who receives GitHub's failure notifications. Delivery (CDN, CORS,
+hashes, search and API) is verified on every run, even while data is stale.
+Data commits, including the daily source-status record during an outage, keep
+the public repository active and avoid GitHub's 60-day inactivity suspension.
 
 Run the same read-only delivery check locally with `python tools/catalog/check.py`.
+
+## Source outages
+
+The crawler reads the subject list from the
+[CUHK source](https://rgsntl.rgs.cuhk.edu.hk/aqs_prd_applx/Public/tt_dsp_crse_catalog.aspx)
+first. That request is also the reachability probe: three attempts with
+10-second connection timeouts and 15/30-second pauses, about a minute and a
+quarter in total.
+
+- **Source down** (connection failure or timeout, HTTP 5xx, 403/429, or the
+  maintenance page): the run stops before crawling, validating or publishing.
+  `refresh.py` exits with status 75, and the workflow ends green with a warning.
+  The live manifest keeps its version, objects and `checkedAt` and gains
+  `source: {status: "unavailable", reason, since, lastAttemptAt}`, which the
+  health check uses to tell a known outage from a stalled pipeline. The app
+  does not display it. `source-status.json` is committed to the data repository, and one issue labelled
+  `catalog-source-outage` is opened (later runs update it rather than comment).
+- **Source fails mid-crawl**: completed subjects stay in the checkpoint group
+  for that Hong Kong date. A subject that keeps failing on network errors
+  triggers a fresh probe. If the probe also fails, the run is recorded as an
+  outage as above. If the source answers, it is a crawler fault and the run
+  fails. Request errors that the scraper swallows while reading course details
+  now cause the subject to be retried. If they persist while the source is up,
+  the subject is saved as before and listed in `subjectsWithRequestErrors`.
+- **Anything else** (moved page/404, missing subject list, parser or
+  validation errors) fails the run loudly, because it needs a code change.
+- **Recovery**: runs at 04:23, 10:53, 16:53 and 22:53 HKT keep probing. The
+  first successful full crawl publishes a manifest without `source` and
+  closes the issue.
+
+The delivery health check passes with a warning while the stale snapshot is
+explained by an outage that the refresh job confirmed within 36 hours. If the
+refresh job itself stops running, the notice ages out and the check fails again.
+
+If the source stays down, first check whether it is down for everyone. For
+example, try it from several regions with an online TCP checker. CUHK
+publishes the timetable inside CUSIS, which needs a login, so there is no
+public mirror to switch to automatically. Options are to wait for the source,
+to ask the Registry whether the public timetable has moved, or, if it is now
+restricted to the campus network, to run this workflow on a self-hosted runner
+inside that network.
 
 Dispatch with `publish_only=true` to reapply the policy to the currently
 published dataset without another crawl or app deployment. This refuses a stale
