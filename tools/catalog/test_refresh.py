@@ -81,6 +81,248 @@ class SubjectIndexTests(unittest.TestCase):
         self.assertEqual(self.session.get.call_count, 3)
 
 
+    def subject_list(self):
+        codes = [f'T{chr(65 + n // 26)}{chr(65 + n % 26)}A' for n in range(100)]
+        options = ''.join(f'<option value="{code}">{code}</option>' for code in codes)
+        return codes, self.response(f'<select id="ddl_subject"><option value=""></option>{options}</select>')
+
+    def test_unreachable_source_becomes_an_outage_after_bounded_attempts(self):
+        import requests
+        self.session.get.side_effect = requests.ConnectTimeout('connect timeout=10')
+        with patch.object(refresh.time, 'sleep') as sleep, \
+                self.assertRaises(refresh.SourceUnavailable) as raised:
+            refresh.load_subject_codes(self.session, self.url)
+        self.assertEqual(raised.exception.reason, 'unreachable')
+        self.assertEqual(raised.exception.cause, 'ConnectTimeout')
+        self.assertEqual(self.session.get.call_count, 3)
+        self.assertEqual([call.args[0] for call in sleep.call_args_list], [15, 30])
+
+    def test_moved_page_fails_loudly_instead_of_waiting_for_recovery(self):
+        import requests
+        response = requests.Response()
+        response.status_code = 404
+        self.session.get.side_effect = requests.HTTPError(response=response)
+        with patch.object(refresh.time, 'sleep'), self.assertRaises(requests.HTTPError):
+            refresh.load_subject_codes(self.session, self.url)
+        self.assertEqual(self.session.get.call_count, 1)
+
+    def test_transient_server_error_is_retried(self):
+        import requests
+        response = requests.Response()
+        response.status_code = 503
+        codes, page = self.subject_list()
+        self.session.get.side_effect = [requests.HTTPError(response=response), page]
+        with patch.object(refresh.time, 'sleep'):
+            self.assertEqual(refresh.load_subject_codes(self.session, self.url), codes)
+
+
+class OutageTests(unittest.TestCase):
+    """Crawls whose source fails part-way, driven by a fake scraper."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp.name)
+        self.data = self.root / 'data'
+        (self.data / 'courses').mkdir(parents=True)
+        (self.data / 'derived').mkdir()
+        (self.data / 'derived' / 'faculty_subjects.json').write_text('{}')
+        self.s3 = MemoryS3()
+        self.behaviour = {}
+        self.calls = []
+        self.cwd = Path.cwd()
+        self.search_path = sys.path[:]
+
+    def tearDown(self):
+        os.chdir(self.cwd)
+        sys.path[:] = self.search_path
+        self.temp.cleanup()
+
+    def crawl(self, probe):
+        test = self
+
+        class Scraper:
+            def __init__(self, dirname, timestamp, **kwargs):
+                self.root = Path(dirname) / timestamp
+                (self.root / 'courses').mkdir(parents=True, exist_ok=True)
+                self.log_file = StringIO()
+                self.sess = MagicMock()
+                self.raw_request = self.sess.request
+                self.raw_request.return_value = MagicMock(url='https://example.test/catalog')
+                self.get_captcha = MagicMock()
+                self.course_url = 'https://example.test/catalog'
+
+            def search_subject(self, code):
+                test.calls.append(code)
+                action = test.behaviour.get(code)
+                outcome = action(test.calls.count(code)) if action else None
+                if isinstance(outcome, tuple):
+                    # parse_course_detail logs request errors and carries on.
+                    self.raw_request.side_effect = outcome[1]
+                    try:
+                        self.sess.request('POST', self.course_url)
+                    except Exception:
+                        pass
+                    self.raw_request.side_effect = None
+                elif outcome is not None:
+                    raise outcome
+                (self.root / 'courses' / f'{code}.json').write_text('[]')
+
+            def generate_stat(self):
+                (self.root / 'derived').mkdir(exist_ok=True)
+                (self.root / 'derived' / 'faculty_subjects.json').write_text('{}')
+
+        module = ModuleType('cuscraper')
+        module.CourseScraper = Scraper
+
+        def subject_codes(session, url, delays=(0, 15, 30)):
+            return ['AAAA', 'BBBB', 'CCCC'] if delays == (0, 15, 30) else probe()
+
+        work = self.root / f'work{len(self.calls)}-{len(self.s3.writes)}'
+        work.mkdir()
+        with patch.dict(sys.modules, {'cuscraper': module}), \
+                patch.object(refresh, 'load_subject_codes', side_effect=subject_codes):
+            return refresh.crawl(self.s3, 'catalog', self.data, work, 'group', '2026-27 Term 2', None, 1)
+
+    @staticmethod
+    def source_down():
+        raise refresh.SourceUnavailable('unreachable')
+
+    def test_source_dying_mid_crawl_is_an_outage_and_keeps_checkpoints(self):
+        import requests
+        self.behaviour['BBBB'] = lambda attempt: requests.ConnectionError('connection reset')
+        with self.assertRaises(refresh.SourceUnavailable) as raised:
+            self.crawl(probe=self.source_down)
+        self.assertEqual(raised.exception.reason, 'unreachable')
+        self.assertIn('checkpoints/group/AAAA.json', self.s3.objects)
+        self.assertNotIn('checkpoints/group/BBBB.json', self.s3.objects)
+        self.assertNotIn('CCCC', self.calls)
+        self.assertEqual(self.calls.count('BBBB'), 3)
+
+    def test_persistent_failure_with_a_live_source_is_a_crawler_fault(self):
+        import requests
+        self.behaviour['BBBB'] = lambda attempt: requests.ReadTimeout('read timeout=30')
+        with self.assertRaises(requests.ReadTimeout):
+            self.crawl(probe=lambda: ['AAAA', 'BBBB', 'CCCC'])
+
+    def test_parser_fault_never_probes_or_hides_as_an_outage(self):
+        self.behaviour['BBBB'] = lambda attempt: KeyError('missing column')
+        probe = MagicMock()
+        with self.assertRaises(KeyError):
+            self.crawl(probe=probe)
+        probe.assert_not_called()
+
+    def test_maintenance_stops_without_retrying(self):
+        self.behaviour['AAAA'] = lambda attempt: refresh.UpstreamMaintenance()
+        with self.assertRaises(refresh.UpstreamMaintenance):
+            self.crawl(probe=MagicMock())
+        self.assertEqual(self.calls, ['AAAA'])
+
+    def test_swallowed_request_error_retries_the_subject(self):
+        import requests
+        self.behaviour['BBBB'] = lambda attempt: ('swallow', requests.ConnectionError('dropped')) \
+            if attempt == 1 else None
+        _, count, _, partial = self.crawl(probe=MagicMock())
+        self.assertEqual((count, partial), (3, []))
+        self.assertEqual(self.calls.count('BBBB'), 2)
+
+    def test_swallowed_errors_during_an_outage_are_not_saved_as_partial_data(self):
+        import requests
+        self.behaviour['BBBB'] = lambda attempt: ('swallow', requests.ConnectTimeout('timed out'))
+        with self.assertRaises(refresh.SourceUnavailable):
+            self.crawl(probe=self.source_down)
+        self.assertNotIn('checkpoints/group/BBBB.json', self.s3.objects)
+
+    def test_one_failing_page_with_a_live_source_keeps_previous_behaviour(self):
+        import requests
+        self.behaviour['BBBB'] = lambda attempt: ('swallow', requests.ReadTimeout('slow page'))
+        _, count, _, partial = self.crawl(probe=lambda: ['AAAA', 'BBBB', 'CCCC'])
+        self.assertEqual((count, partial), (3, ['BBBB']))
+
+
+class OutageRecordTests(unittest.TestCase):
+    def setUp(self):
+        self.s3 = MemoryS3()
+        self.previous = {'schemaVersion': 1, 'version': 'a' * 64, 'checkedAt': '2026-12-03T21:04:23.472Z',
+                         'publishedAt': '2026-12-03T21:04:23.472Z', 'currentTerm': '2026-27 Term 2'}
+        self.s3.objects['published/manifest.json'] = refresh.canonical(self.previous)
+
+    def record(self, moment):
+        previous, etag = refresh.get_json(self.s3, 'catalog', 'published/manifest.json')
+        return refresh.record_outage(self.s3, 'catalog', previous, etag,
+                                     refresh.SourceUnavailable('unreachable'), moment)
+
+    def test_marks_live_manifest_without_touching_content_or_crawl_time(self):
+        first = datetime(2026, 12, 20, 2, tzinfo=timezone.utc)
+        self.record(first)
+        source = self.record(first + timedelta(hours=6))
+        manifest = json.loads(self.s3.objects['published/manifest.json'])
+        self.assertEqual({k: manifest[k] for k in self.previous}, self.previous)
+        self.assertEqual(manifest['source'], source)
+        self.assertEqual(source, {'status': 'unavailable', 'reason': 'unreachable',
+                                  'since': '2026-12-20T02:00:00.000Z',
+                                  'lastAttemptAt': '2026-12-20T08:00:00.000Z'})
+
+    def test_refuses_to_overwrite_a_concurrent_publication(self):
+        previous, etag = refresh.get_json(self.s3, 'catalog', 'published/manifest.json')
+        self.s3.objects['published/manifest.json'] = refresh.canonical({**self.previous, 'version': 'b' * 64})
+        with self.assertRaisesRegex(RuntimeError, 'Concurrent'):
+            refresh.record_outage(self.s3, 'catalog', previous, etag, refresh.SourceUnavailable('maintenance'))
+
+    def test_repository_status_changes_at_most_daily(self):
+        source = {'status': 'unavailable', 'reason': 'unreachable', 'since': '2026-12-20T02:00:00.000Z',
+                  'lastAttemptAt': '2026-12-20T08:00:00.000Z'}
+        later = {**source, 'lastAttemptAt': '2026-12-20T14:00:00.000Z'}
+        day = date(2026, 12, 20)
+        self.assertEqual(refresh.source_status(source, 'x', day), refresh.source_status(later, 'x', day))
+        self.assertEqual(refresh.source_status(None, 'x', day),
+                         {'status': 'available', 'lastCheckedOn': '2026-12-20', 'lastFullCrawlAt': 'x'})
+
+    def test_main_skips_publication_and_exits_for_retry(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp)
+            boto3 = ModuleType('boto3')
+            boto3.client = lambda *args, **kwargs: self.s3
+            argv = ['refresh.py', '--data-dir', str(data), '--bucket', 'catalog', '--run-id', 'group']
+            cwd = Path.cwd()
+            try:
+                with patch.dict(sys.modules, {'boto3': boto3}), patch.object(sys, 'argv', argv), \
+                        patch.object(refresh, 'crawl', side_effect=refresh.SourceUnavailable('unreachable')), \
+                        self.assertRaises(SystemExit) as exited:
+                    refresh.main()
+            finally:
+                os.chdir(cwd)
+            self.assertEqual(exited.exception.code, refresh.EXIT_SOURCE_UNAVAILABLE)
+            self.assertFalse((data / 'last-update.json').exists())
+            status = json.loads((data / 'source-status.json').read_text())
+            self.assertEqual((status['status'], status['reason'], status['lastFullCrawlAt']),
+                             ('unavailable', 'unreachable', self.previous['checkedAt']))
+        manifest = json.loads(self.s3.objects['published/manifest.json'])
+        self.assertEqual(manifest['version'], self.previous['version'])
+        self.assertEqual(manifest['source']['status'], 'unavailable')
+
+    def test_full_crawl_clears_the_notice_but_publish_only_keeps_it(self):
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: __import__('shutil').rmtree(root))
+        for name in ('courses', 'resources', 'derived'):
+            (root / name).mkdir()
+        files = {
+            'courses/TEST.json': [{'code': '1000', 'title': 'Test course'}],
+            'resources/course_list.json': {'TEST': [{'c': 'TEST1000'}]},
+            'resources/instructors.json': [],
+            'derived/faculty_subjects.json': {'Science': ['TEST']},
+            'derived/subject_course_names.json': {'TEST': ['1000']},
+        }
+        for name, value in files.items():
+            (root / name).write_text(json.dumps(value))
+        s3 = MemoryS3()
+        notice = {'status': 'unavailable', 'reason': 'unreachable'}
+        kept, _ = refresh.publish(s3, 'catalog', root, '2026-27 Term 2', None, None, source=notice)
+        self.assertEqual(kept['source'], notice)
+        etag = hashlib.md5(s3.objects['published/manifest.json']).hexdigest()
+        cleared, _ = refresh.publish(s3, 'catalog', root, '2026-27 Term 2', kept, etag)
+        self.assertNotIn('source', cleared)
+
+
 class CheckpointTests(unittest.TestCase):
     def test_rejects_stale_future_and_mismatched_checkpoints(self):
         now = datetime(2026, 12, 5, 16, tzinfo=timezone.utc)
@@ -154,10 +396,11 @@ class CheckpointTests(unittest.TestCase):
                 self.assertEqual(checked, ['AAAA', 'BBBB'])
 
                 maintenance = False
-                output, count, observed = run('recovery')
+                output, count, observed, partial = run('recovery')
 
             self.assertEqual(checked, ['AAAA', 'BBBB', 'BBBB', 'CCCC'])
             self.assertEqual(count, 3)
+            self.assertEqual(partial, [])
             self.assertTrue((output / 'courses' / 'AAAA.json').is_file())
             oldest = datetime.fromisoformat(first).isoformat(timespec='milliseconds').replace('+00:00', 'Z')
             self.assertEqual(observed, oldest)
