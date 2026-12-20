@@ -1,5 +1,4 @@
 import { makeObservable, observable, action, runInAction } from 'mobx';
-import type { CatalogSource } from 'cutopia-types';
 import {
   CourseQuery,
   CourseSearchItem,
@@ -37,7 +36,6 @@ class DataStore extends StorePrototype {
   @observable faculties = initialFaculties;
   @observable catalogVersion = '';
   @observable catalogCheckedAt = 0;
-  @observable catalogSource: CatalogSource | null = null;
   private resourceVersions: Record<string, string> = {};
   constructor() {
     super(LOAD_KEYS, RESET_KEYS, DEFAULT_VALUES);
@@ -64,7 +62,6 @@ class DataStore extends StorePrototype {
       this.terms = manifest.availableTerms;
       this.catalogVersion = manifest.version;
       this.catalogCheckedAt = Date.parse(manifest.checkedAt);
-      this.catalogSource = manifest.source || null;
     });
     return manifest;
   }
