@@ -8,6 +8,7 @@ import { STATICS_EXPIRE_BEFORE } from '../../../config';
 import { getMMMDDYY } from '../../../helpers/getTime';
 import styles from '../../../styles/components/about/About.module.scss';
 import Card from '../../atoms/Card';
+import CatalogFreshnessNotice from '../../molecules/CatalogFreshnessNotice';
 import AboutSection from '../AboutSection';
 
 const AboutTab: FC = observer(() => {
@@ -42,7 +43,7 @@ const AboutTab: FC = observer(() => {
             here
           </Link>{' '}
           (
-          {`Last checked: ${getMMMDDYY(
+          {`Last synced: ${getMMMDDYY(
             data.catalogCheckedAt || STATICS_EXPIRE_BEFORE,
             false,
             false,
@@ -50,9 +51,10 @@ const AboutTab: FC = observer(() => {
           )}`}
           )
         </p>
+        <CatalogFreshnessNotice />
         <p>
           The courses information is fetched and parsed from{' '}
-          <Link href="http://rgsntl.rgs.cuhk.edu.hk/aqs_prd_applx/Public/tt_dsp_crse_catalog.aspx">
+          <Link href="https://rgsntl.rgs.cuhk.edu.hk/aqs_prd_applx/Public/tt_dsp_crse_catalog.aspx">
             Browse Course Catalog
           </Link>{' '}
           using a{' '}
