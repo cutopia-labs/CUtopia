@@ -1,5 +1,6 @@
 import { makeObservable, observable, action } from 'mobx';
-import { cloneDeep, isEqual } from 'lodash';
+import cloneDeep from 'lodash/cloneDeep';
+import isEqual from 'lodash/isEqual';
 import {
   PlannerCourse,
   Planner,
