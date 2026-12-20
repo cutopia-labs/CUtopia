@@ -8,7 +8,7 @@ import {
 import clsx from 'clsx';
 import { FC } from 'react';
 
-import { unescape } from 'lodash';
+import unescape from 'lodash/unescape';
 import styles from '../../styles/components/planner/PlannerCart.module.scss';
 import { usePlanner } from '../../store';
 import Card from '../atoms/Card';

@@ -3,7 +3,7 @@ import { useLazyQuery, useMutation } from '@apollo/client';
 import { Button, Dialog } from '@mui/material';
 import clsx from 'clsx';
 import copy from 'copy-to-clipboard';
-import { debounce } from 'lodash';
+import debounce from 'lodash/debounce';
 import { reaction } from 'mobx';
 import { observer } from 'mobx-react-lite';
 import { useRouter } from 'next/router';
